@@ -469,8 +469,7 @@ impl Connection {
 		options: &ConnectOptions,
 		resolved: impl Stream<Item = std::result::Result<SocketAddr, resolver::Error>>,
 	) -> Result<(client::Client, data::Connection)> {
-		pin_utils::pin_mut!(resolved);
-		let mut resolved: Pin<_> = resolved;
+		let mut resolved = std::pin::pin!(resolved);
 
 		let mut cancellation = options.cancellation.subscribe();
 		let mut errors = Vec::new();
