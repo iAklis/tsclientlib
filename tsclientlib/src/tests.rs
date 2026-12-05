@@ -2,7 +2,11 @@ use once_cell::sync::Lazy;
 use ts_bookkeeping::messages::s2c::InMessage;
 use tsproto_packets::packets::{Direction, Flags, OutPacket, PacketType};
 
-static TRACING: Lazy<()> = Lazy::new(|| tracing_subscriber::fmt().with_test_writer().init());
+static TRACING: Lazy<()> = Lazy::new(|| {
+	// QuickCheck may already own the log facade. Install only the tracing subscriber.
+	let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+	tracing::subscriber::set_global_default(subscriber).expect("install test tracing subscriber");
+});
 
 pub(crate) fn create_logger() { Lazy::force(&TRACING); }
 

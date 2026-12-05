@@ -82,6 +82,39 @@ enum ParseIpResult<'a> {
 /// `[::1]:9987`
 #[instrument]
 pub fn resolve(address: String) -> impl Stream<Item = Result<SocketAddr>> {
+	resolve_with(address, SystemNetwork)
+}
+
+// Keep network selection private; production uses the OS and public nickname service.
+trait ResolveNetwork: Clone + Send + Sync + 'static {
+	fn dns(&self) -> Result<TokioResolver>;
+	fn lookup_host(
+		&self, host: &str, port: u16,
+	) -> impl std::future::Future<Output = Result<Vec<SocketAddr>>> + Send;
+	fn nickname_url(&self) -> &str {
+		NICKNAME_LOOKUP_ADDRESS
+	}
+}
+
+#[derive(Clone, Copy)]
+struct SystemNetwork;
+
+impl ResolveNetwork for SystemNetwork {
+	fn dns(&self) -> Result<TokioResolver> {
+		create_resolver()
+	}
+
+	async fn lookup_host(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>> {
+		net::lookup_host((host, port))
+			.await
+			.map(|addrs| addrs.collect())
+			.map_err(Error::ResolveHost)
+	}
+}
+
+fn resolve_with(
+	address: String, network: impl ResolveNetwork,
+) -> impl Stream<Item = Result<SocketAddr>> {
 	debug!("Starting resolve");
 	let addr;
 	let port;
@@ -103,7 +136,7 @@ pub fn resolve(address: String) -> impl Stream<Item = Result<SocketAddr>> {
 	let res = if !address.contains('.') && addr != "localhost" {
 		debug!("Resolving nickname");
 		// Could be a server nickname
-		resolve_nickname(address.clone())
+		resolve_nickname_with(address.clone(), network.clone())
 			.map_ok(move |mut addr| {
 				if let Some(port) = port {
 					addr.set_port(port);
@@ -118,23 +151,29 @@ pub fn resolve(address: String) -> impl Stream<Item = Result<SocketAddr>> {
 	// The system config does not yet work on android:
 	// https://github.com/bluejekyll/trust-dns/issues/652
 	let addr2 = addr.clone();
+	let srv_network = network.clone();
 	// TODO Move current span into stream
 	let res = res.chain(
 		stream::once(async move {
-			let resolver = create_resolver()?;
-
 			// Try to get the address by an SRV record
-			Result::<_>::Ok(resolve_srv(resolver, format!("{DNS_PREFIX_UDP}{addr2}.")))
+			Result::<_>::Ok(resolve_srv(srv_network, format!("{DNS_PREFIX_UDP}{addr2}.")).map_ok(
+				move |mut addr| {
+					if let Some(port) = port {
+						addr.set_port(port);
+					}
+					addr
+				},
+			))
 		})
 		.try_flatten(),
 	);
 
 	// Try to get the address of a tsdns server by an SRV record
 	let addr2 = addr.clone();
+	let srv_network = network.clone();
 	// TODO Move current span into stream
 	let res = res.chain(
 		stream::once(async move {
-			let resolver = create_resolver()?;
 			// Trim address to two components
 			let name = if let Some(i) = addr2.rfind('.').and_then(|i| addr2[..i].rfind('.')) {
 				&addr2[i + 1..]
@@ -142,7 +181,7 @@ pub fn resolve(address: String) -> impl Stream<Item = Result<SocketAddr>> {
 				&addr2
 			};
 			// Pick the first srv record of the first server that answers
-			Result::<_>::Ok(resolve_srv(resolver, format!("{DNS_PREFIX_TCP}{name}.")).and_then(
+			Result::<_>::Ok(resolve_srv(srv_network, format!("{DNS_PREFIX_TCP}{name}.")).and_then(
 				move |srv| {
 					let address = address.clone();
 					async move {
@@ -163,9 +202,10 @@ pub fn resolve(address: String) -> impl Stream<Item = Result<SocketAddr>> {
 	// Interpret as normal address and resolve with system resolver
 	let res = res.chain(
 		stream::once(async move {
-			let res = net::lookup_host((addr.as_str(), port.unwrap_or(DEFAULT_PORT)))
-				.await
-				.map_err(Error::ResolveHost)?
+			let res = network
+				.lookup_host(&addr, port.unwrap_or(DEFAULT_PORT))
+				.await?
+				.into_iter()
 				.map(Ok)
 				.collect::<Vec<_>>();
 			Result::<_>::Ok(stream::iter(res))
@@ -285,10 +325,16 @@ fn parse_ip(address: &str) -> Result<ParseIpResult<'_>> {
 }
 
 pub fn resolve_nickname(nickname: String) -> impl Stream<Item = Result<SocketAddr>> {
+	resolve_nickname_with(nickname, SystemNetwork)
+}
+
+fn resolve_nickname_with(
+	nickname: String, network: impl ResolveNetwork,
+) -> impl Stream<Item = Result<SocketAddr>> {
 	stream::once(async {
 		let nickname = nickname;
 		let url =
-			reqwest::Url::parse_with_params(NICKNAME_LOOKUP_ADDRESS, Some(("name", &nickname)))
+			reqwest::Url::parse_with_params(network.nickname_url(), Some(("name", &nickname)))
 				.map_err(Error::NicknameParseUrl)?;
 		let body = reqwest::get(url)
 			.await
@@ -306,15 +352,16 @@ pub fn resolve_nickname(nickname: String) -> impl Stream<Item = Result<SocketAdd
 
 		Result::<_>::Ok(
 			stream::iter(addrs)
-				.and_then(|addr| async move {
-					match parse_ip(&addr)? {
-						ParseIpResult::Addr(a) => Ok(stream::once(future::ok(a)).left_stream()),
-						ParseIpResult::Other(a, p) => {
-							let addrs = net::lookup_host((a, p.unwrap_or(DEFAULT_PORT)))
-								.await
-								.map_err(Error::ResolveHost)?
-								.collect::<Vec<_>>();
-							Ok(stream::iter(addrs).map(Result::<_>::Ok).right_stream())
+				.and_then(move |addr| {
+					let network = network.clone();
+					async move {
+						match parse_ip(&addr)? {
+							ParseIpResult::Addr(a) => Ok(stream::once(future::ok(a)).left_stream()),
+							ParseIpResult::Other(a, p) => {
+								let addrs =
+									network.lookup_host(a, p.unwrap_or(DEFAULT_PORT)).await?;
+								Ok(stream::iter(addrs).map(Result::<_>::Ok).right_stream())
+							}
 						}
 					}
 				})
@@ -340,8 +387,11 @@ pub async fn resolve_tsdns<A: net::ToSocketAddrs>(server: A, addr: &str) -> Resu
 	}
 }
 
-fn resolve_srv(resolver: TokioResolver, addr: String) -> impl Stream<Item = Result<SocketAddr>> {
+fn resolve_srv(
+	network: impl ResolveNetwork, addr: String,
+) -> impl Stream<Item = Result<SocketAddr>> {
 	stream::once(async {
+		let resolver = network.dns()?;
 		let lookup = resolver.srv_lookup(addr).await.map_err(Error::SrvLookup)?;
 		let srvs = lookup
 			.answers()
@@ -352,43 +402,24 @@ fn resolve_srv(resolver: TokioResolver, addr: String) -> impl Stream<Item = Resu
 			})
 			.collect::<Vec<_>>();
 
-		let prios = srvs.iter().chunk_by(|srv| srv.priority);
-		let entries = prios.into_iter().sorted_by_key(|(p, _)| *p);
-
-		// Select by weight
+		let srvs = srvs.into_iter().sorted_by_key(|srv| srv.priority).collect::<Vec<_>>();
+		let prios = srvs.into_iter().chunk_by(|srv| srv.priority);
 		let mut sorted_entries = Vec::new();
-		for (_, es) in entries {
-			let mut zero_entries = Vec::new();
-
-			// All non-zero entries
-			let mut entries = es
-				.filter_map(|e| {
-					if e.weight == 0 {
-						zero_entries.push(e);
-						None
-					} else {
-						Some(e)
-					}
-				})
-				.collect::<Vec<_>>();
-
+		for (_, entries) in &prios {
+			// RFC 2782: zero-weight records come first and remain selectable.
+			let mut entries = entries.sorted_by_key(|srv| srv.weight).collect::<Vec<_>>();
 			while !entries.is_empty() {
-				let weight: u32 = entries.iter().map(|e| e.weight as u32).sum();
-				let mut w = rand::rng().random_range(0..=weight);
-				if w == 0 {
-					// Pick the first entry with weight 0
-					if let Some(i) = entries.iter().position(|e| e.weight == 0) {
-						sorted_entries.push(entries.remove(i));
-					}
-				}
-				for i in 0..entries.len() {
-					let weight = entries[i].weight as u32;
-					if w <= weight {
-						sorted_entries.push(entries.remove(i));
-						break;
-					}
-					w -= weight;
-				}
+				let total: u32 = entries.iter().map(|srv| u32::from(srv.weight)).sum();
+				let selected = rand::rng().random_range(0..=total);
+				let mut cumulative = 0;
+				let index = entries
+					.iter()
+					.position(|srv| {
+						cumulative += u32::from(srv.weight);
+						cumulative >= selected
+					})
+					.unwrap();
+				sorted_entries.push(entries.remove(index));
 			}
 		}
 
@@ -398,13 +429,17 @@ fn resolve_srv(resolver: TokioResolver, addr: String) -> impl Stream<Item = Resu
 			.collect::<Vec<Result<(String, u16)>>>();
 		drop(resolver);
 		Ok(stream::iter(res)
-			.and_then(|(e, port)| async move {
-				let res = net::lookup_host((e.as_str(), port))
-					.await
-					.map_err(Error::ResolveHost)?
-					.map(Ok)
-					.collect::<Vec<_>>();
-				Ok(stream::iter(res))
+			.and_then(move |(e, port)| {
+				let network = network.clone();
+				async move {
+					let res = network
+						.lookup_host(&e, port)
+						.await?
+						.into_iter()
+						.map(Ok)
+						.collect::<Vec<_>>();
+					Ok(stream::iter(res))
+				}
 			})
 			.try_flatten())
 	})
@@ -412,103 +447,5 @@ fn resolve_srv(resolver: TokioResolver, addr: String) -> impl Stream<Item = Resu
 }
 
 #[cfg(test)]
-mod test {
-	use super::*;
-	use crate::tests::create_logger;
-
-	#[test]
-	fn parse_ip_without_port() {
-		let res = parse_ip("127.0.0.1");
-		assert_eq!(
-			res.unwrap(),
-			ParseIpResult::Addr(format!("127.0.0.1:{}", DEFAULT_PORT).parse().unwrap())
-		);
-	}
-
-	#[test]
-	fn parse_ip_with_port() {
-		let res = parse_ip("127.0.0.1:1");
-		assert_eq!(res.unwrap(), ParseIpResult::Addr("127.0.0.1:1".parse().unwrap()));
-	}
-
-	#[test]
-	fn parse_ip6_without_port() {
-		let res = parse_ip("::");
-		assert_eq!(
-			res.unwrap(),
-			ParseIpResult::Addr(format!("[::]:{}", DEFAULT_PORT).parse().unwrap())
-		);
-	}
-
-	#[test]
-	fn parse_ip6_without_port2() {
-		let res = parse_ip("[::]");
-		assert_eq!(
-			res.unwrap(),
-			ParseIpResult::Addr(format!("[::]:{}", DEFAULT_PORT).parse().unwrap())
-		);
-	}
-
-	#[test]
-	fn parse_ip6_with_port() {
-		let res = parse_ip("[::]:1");
-		assert_eq!(res.unwrap(), ParseIpResult::Addr("[::]:1".parse().unwrap()));
-	}
-
-	#[test]
-	fn parse_ip_address_without_port() {
-		assert_eq!(parse_ip("localhost").unwrap(), ParseIpResult::Other("localhost", None));
-	}
-
-	#[test]
-	fn parse_ip_address_with_port() {
-		assert_eq!(parse_ip("localhost:1").unwrap(), ParseIpResult::Other("localhost", Some(1)));
-	}
-
-	#[test]
-	fn parse_ip_with_large_port() {
-		assert!(parse_ip("127.0.0.1:65536").is_err());
-	}
-
-	#[tokio::test]
-	async fn resolve_localhost() {
-		create_logger();
-		let res: Vec<_> = resolve("127.0.0.1".into()).map(|r| r.unwrap()).collect().await;
-		let addr = format!("127.0.0.1:{}", DEFAULT_PORT).parse::<SocketAddr>().unwrap();
-		assert_eq!(res.as_slice(), &[addr]);
-	}
-
-	#[tokio::test]
-	async fn resolve_localhost2() {
-		create_logger();
-		let res: Vec<_> = resolve("localhost".into()).map(|r| r.unwrap()).collect().await;
-		assert!(res.contains(&format!("127.0.0.1:{}", DEFAULT_PORT).parse().unwrap()));
-	}
-
-	#[tokio::test]
-	async fn resolve_example() {
-		create_logger();
-		let res: Vec<_> = resolve("example.com".into()).map(|r| r.unwrap()).collect().await;
-		assert!(!res.is_empty());
-	}
-
-	#[tokio::test]
-	async fn resolve_splamy_de() {
-		create_logger();
-
-		let res: Vec<_> = tokio::time::timeout(
-			Duration::from_secs(5),
-			resolve("splamy.de".into()).map(|r| r.unwrap()).collect(),
-		)
-		.await
-		.expect("Resolve takes unacceptable long");
-		assert!(res.contains(&format!("37.120.179.68:{}", DEFAULT_PORT).parse().unwrap()));
-	}
-
-	#[tokio::test]
-	async fn resolve_loc() {
-		create_logger();
-		let res: Vec<_> = resolve("loc".into()).map(|r| r.unwrap()).collect().await;
-		assert!(res.contains(&format!("127.0.0.1:{}", DEFAULT_PORT).parse().unwrap()));
-	}
-}
+#[path = "resolver/tests.rs"]
+mod test;
