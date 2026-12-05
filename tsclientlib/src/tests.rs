@@ -164,7 +164,8 @@ async fn disconnect_during_handshake_does_not_poll_more_resolved_addresses() {
 	let options = connection.options.clone();
 	let further_polls = Arc::new(AtomicUsize::new(0));
 	let observed_polls = further_polls.clone();
-	let resolved = futures::stream::once(futures::future::ready(Ok(address))).chain(
+	// Exercise cancellation with a !Unpin address stream.
+	let resolved = futures::stream::once(async move { Ok(address) }).chain(
 		futures::stream::poll_fn(move |_| {
 			further_polls.fetch_add(1, Ordering::SeqCst);
 			Poll::Pending
